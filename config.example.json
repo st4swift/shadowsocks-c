@@ -1,0 +1,11 @@
+{
+    "server": "::",
+    "server_port": 123,
+    "password": "u9V5Y7xP2kQ8mN1zR4tW6cB3fH0jL9aD2eG5sK8vX1M=",
+    "method": "2022-blake3-aes-256-gcm",
+    "timeout": 300,
+    "mode": "tcp_and_udp",
+    "ipv6_first": false,
+    "max_conns": 4096,
+    "dns_workers": 4
+}

@@ -1,0 +1,24 @@
+FROM debian:13-slim AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        pkg-config \
+        libssl-dev \
+        file \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Makefile ./
+COPY src ./src
+COPY tests ./tests
+
+# Build with Debian 13 GCC 14 (-std=c23) and run full unit + IPv4/IPv6 E2E tests
+RUN cc --version \
+    && make clean all test \
+    && strip --strip-unneeded ss-server \
+    && file ss-server \
+    && ldd ss-server
+
+FROM scratch AS export
+COPY --from=builder /src/ss-server /ss-server-linux-x86_64

@@ -1,0 +1,25 @@
+{
+    "server": "::",
+    "timeout": 300,
+    "mode": "tcp_and_udp",
+    "ipv6_first": false,
+    "dns_workers": 4,
+    "servers": [
+        {
+            "server_port": 8388,
+            "password": "u9V5Y7xP2kQ8mN1zR4tW6cB3fH0jL9aD2eG5sK8vX1M=",
+            "method": "2022-blake3-aes-256-gcm"
+        },
+        {
+            "server_port": 8389,
+            "password": "SltovJBRjzfjux/H+sIZdA==",
+            "method": "2022-blake3-aes-128-gcm",
+            "mode": "tcp_only"
+        },
+        {
+            "server_port": 8390,
+            "password": "pK8nQ3wR9xT2vY6bM1zC4fH7jL0sD5gN8eW3kP6mX2A=",
+            "method": "2022-blake3-chacha20-poly1305"
+        }
+    ]
+}

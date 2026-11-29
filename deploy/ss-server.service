@@ -1,0 +1,53 @@
+[Unit]
+Description=Shadowsocks C23 Server (SIP022 / AEAD, Multi-Port)
+Documentation=https://shadowsocks.org/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=shadowsocks
+Group=shadowsocks
+ExecStart=/usr/local/bin/ss-server -c /etc/shadowsocks/config.json
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=10s
+KillMode=mixed
+
+# Resource limits (each TCP connection uses 2 fds; headroom for multi-port listeners)
+LimitNOFILE=131072
+
+# Allow binding privileged ports (< 1024, e.g. 443) without running as root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Sandboxing & security hardening (Debian 13 / systemd)
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+# Logging via systemd journal
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ss-server
+
+[Install]
+WantedBy=multi-user.target
