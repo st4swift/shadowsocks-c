@@ -169,6 +169,9 @@ sudo bash install-debian13.sh --config ./config.multiport.example.json --open-fi
 
 # 4. 卸载服务与二进制（默认保留 /etc/shadowsocks 配置目录）
 sudo bash install-debian13.sh --uninstall
+
+# 5. 查看全部参数 
+bash install-debian13.sh --help
 ```
 
 常用运维命令（在 Debian 13 服务器上执行）：
