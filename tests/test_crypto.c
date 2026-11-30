@@ -2,9 +2,11 @@
 #include "base64.h"
 #include "blake3.h"
 #include "buffer.h"
+#include "client_config.h"
 #include "config.h"
 #include "crypto.h"
 #include "replay.h"
+#include "sysproxy.h"
 #include "xchacha20.h"
 
 #include <arpa/inet.h>
@@ -856,6 +858,216 @@ static void test_config_json(void) {
     printf("[PASS] test_config_json (single-port, port_password, servers[], validation)\n");
 }
 
+static void test_client_stream_and_udp(void) {
+    const char *methods[] = {
+        "2022-blake3-aes-128-gcm",
+        "2022-blake3-aes-256-gcm",
+        "2022-blake3-chacha20-poly1305",
+        "aes-256-gcm",
+        "chacha20-ietf-poly1305",
+    };
+
+    for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        const ss_cipher_info_t *info = ss_cipher_find(methods[i]);
+        assert(info != nullptr);
+
+        char pw[64] = {};
+        if (info->is_aead2022) {
+            uint8_t raw[32] = {};
+            assert(RAND_bytes(raw, (int)info->key_len) == 1);
+            assert(ss_base64_encode(raw, info->key_len, pw, sizeof(pw), nullptr));
+        } else {
+            snprintf(pw, sizeof(pw), "client-test-pw-%zu", i);
+        }
+
+        ss_crypto_t crypto = {};
+        assert(ss_crypto_init(&crypto, methods[i], pw));
+
+        ss_replay_filter_t srv_replay = {}, cli_replay = {};
+        assert(ss_replay_init_custom(&srv_replay, 14, 1'000));
+        assert(ss_replay_init_custom(&cli_replay, 14, 1'000));
+
+        /* TCP client <-> server round-trip (initial empty + multi-chunk payload) */
+        ss_client_stream_t cs = {};
+        ss_aead_stream_t ss = {};
+        assert(ss_client_stream_init(&cs, &crypto));
+        assert(ss_aead_stream_init(&ss, &crypto));
+
+        ss_addr_t target = { .atyp = SS_ATYP_DOMAIN, .port = 8443 };
+        strcpy(target.host.domain, "client-test.example");
+        target.domain_len = (uint8_t)strlen(target.host.domain);
+
+        ss_buf_t c2s = {}, s_plain = {}, s2c = {}, c_plain = {};
+        assert(ss_buf_init(&c2s, 4096));
+        assert(ss_buf_init(&s_plain, 4096));
+        assert(ss_buf_init(&s2c, 4096));
+        assert(ss_buf_init(&c_plain, 4096));
+
+        /* Empty initial payload (tests SIP022 mandatory padding & server-speaks-first) */
+        assert(ss_client_stream_encrypt_init(&cs, &target, nullptr, 0, &c2s) == SS_CRYPTO_OK);
+
+        static constexpr size_t PAYLOAD_LEN = 90'000;
+        uint8_t *payload = malloc(PAYLOAD_LEN);
+        assert(payload != nullptr);
+        for (size_t k = 0; k < PAYLOAD_LEN; k++) payload[k] = (uint8_t)((k * 41 + 7) & 0xFFU);
+        assert(ss_client_stream_encrypt(&cs, payload, PAYLOAD_LEN, &c2s) == SS_CRYPTO_OK);
+
+        assert(ss_aead_stream_decrypt(&ss, &c2s, &s_plain, &srv_replay) == SS_CRYPTO_OK);
+        if (info->is_aead2022) {
+            assert(ss.has_2022_target);
+            assert(ss.target_2022.atyp == SS_ATYP_DOMAIN && ss.target_2022.port == 8443);
+            assert(strcmp(ss.target_2022.host.domain, "client-test.example") == 0);
+            assert(ss_buf_len(&s_plain) == PAYLOAD_LEN);
+            assert(memcmp(ss_buf_read_ptr(&s_plain), payload, PAYLOAD_LEN) == 0);
+        } else {
+            ss_addr_t parsed = {};
+            size_t consumed = 0;
+            assert(ss_addr_parse(ss_buf_read_ptr(&s_plain), ss_buf_len(&s_plain), &parsed, &consumed) == SS_ADDR_OK);
+            assert(parsed.atyp == SS_ATYP_DOMAIN && parsed.port == 8443);
+            assert(ss_buf_len(&s_plain) - consumed == PAYLOAD_LEN);
+            assert(memcmp(ss_buf_read_ptr(&s_plain) + consumed, payload, PAYLOAD_LEN) == 0);
+        }
+
+        /* Server -> client response round-trip */
+        assert(ss_aead_stream_encrypt(&ss, payload, PAYLOAD_LEN, &s2c) == SS_CRYPTO_OK);
+        assert(ss_client_stream_decrypt(&cs, &s2c, &c_plain, &cli_replay) == SS_CRYPTO_OK);
+        assert(ss_buf_len(&c_plain) == PAYLOAD_LEN);
+        assert(memcmp(ss_buf_read_ptr(&c_plain), payload, PAYLOAD_LEN) == 0);
+
+        /* SIP022: request_salt mismatch in server response must be rejected */
+        if (info->is_aead2022) {
+            ss_client_stream_t cs_bad = {};
+            assert(ss_client_stream_init(&cs_bad, &crypto));
+            ss_buf_t dummy = {}, bad_resp = {}, bad_plain = {};
+            assert(ss_buf_init(&dummy, 256));
+            assert(ss_buf_init(&bad_resp, 256));
+            assert(ss_buf_init(&bad_plain, 256));
+            assert(ss_client_stream_encrypt_init(&cs_bad, &target, (const uint8_t *)"hi", 2, &dummy) == SS_CRYPTO_OK);
+            /* Server encrypts with ss's dec_salt (which differs from cs_bad.req_salt) */
+            ss_aead_stream_t ss2 = {};
+            assert(ss_aead_stream_init(&ss2, &crypto));
+            memcpy(ss2.dec_salt, ss.dec_salt, info->salt_len);
+            ss2.salt_verified = true;
+            assert(ss_aead_stream_encrypt(&ss2, (const uint8_t *)"resp", 4, &bad_resp) == SS_CRYPTO_OK);
+            assert(ss_client_stream_decrypt(&cs_bad, &bad_resp, &bad_plain, nullptr) == SS_CRYPTO_BAD_HDR);
+            ss_aead_stream_free(&ss2);
+            ss_client_stream_free(&cs_bad);
+            ss_buf_free(&dummy);
+            ss_buf_free(&bad_resp);
+            ss_buf_free(&bad_plain);
+        }
+
+        free(payload);
+        ss_buf_free(&c2s);
+        ss_buf_free(&s_plain);
+        ss_buf_free(&s2c);
+        ss_buf_free(&c_plain);
+        ss_aead_stream_free(&ss);
+        ss_client_stream_free(&cs);
+
+        /* SIP022 UDP client <-> server round-trip */
+        if (info->is_aead2022) {
+            uint8_t csid[8] = {}, ssid[8] = {}, wrong_csid[8] = {};
+            assert(RAND_bytes(csid, 8) == 1);
+            assert(RAND_bytes(ssid, 8) == 1);
+            memcpy(wrong_csid, csid, 8);
+            wrong_csid[0] ^= 0xFFU;
+
+            uint8_t pkt[1024] = {}, dec[512] = {};
+            size_t pkt_len = 0, dec_len = 0;
+            const char *msg = "hello-sip022-client-udp";
+            assert(ss_aead2022_udp_encrypt_client(&crypto, csid, 42, &target,
+                                                  (const uint8_t *)msg, strlen(msg),
+                                                  pkt, sizeof(pkt), &pkt_len) == SS_CRYPTO_OK);
+
+            ss_udp2022_meta_t srv_meta = {};
+            assert(ss_aead2022_udp_decrypt_client(&crypto, pkt, pkt_len, &srv_meta,
+                                                  dec, sizeof(dec), &dec_len) == SS_CRYPTO_OK);
+            assert(memcmp(srv_meta.client_session_id, csid, 8) == 0);
+            assert(srv_meta.packet_id == 42);
+            assert(dec_len == strlen(msg) && memcmp(dec, msg, dec_len) == 0);
+
+            size_t resp_len = 0;
+            assert(ss_aead2022_udp_encrypt_server(&crypto, ssid, 99, csid, &target,
+                                                  (const uint8_t *)msg, strlen(msg),
+                                                  pkt, sizeof(pkt), &resp_len) == SS_CRYPTO_OK);
+
+            ss_udp2022_resp_meta_t cli_meta = {};
+            assert(ss_aead2022_udp_decrypt_server(&crypto, csid, pkt, resp_len, &cli_meta,
+                                                  dec, sizeof(dec), &dec_len) == SS_CRYPTO_OK);
+            assert(memcmp(cli_meta.server_session_id, ssid, 8) == 0);
+            assert(cli_meta.packet_id == 99);
+            assert(dec_len == strlen(msg) && memcmp(dec, msg, dec_len) == 0);
+
+            /* Wrong client_session_id must be rejected */
+            assert(ss_aead2022_udp_decrypt_server(&crypto, wrong_csid, pkt, resp_len, &cli_meta,
+                                                  dec, sizeof(dec), &dec_len) == SS_CRYPTO_BAD_HDR);
+        }
+
+        ss_replay_free(&srv_replay);
+        ss_replay_free(&cli_replay);
+        ss_crypto_clear(&crypto);
+    }
+
+    printf("[PASS] test_client_stream_and_udp (SIP022 + AEAD-2017 TCP & UDP round-trips)\n");
+}
+
+static void test_client_config_and_sysproxy(void) {
+    char host[64] = {};
+    ss_sysproxy_normalize_host("0.0.0.0", host, sizeof(host));
+    assert(strcmp(host, "127.0.0.1") == 0);
+    ss_sysproxy_normalize_host("::", host, sizeof(host));
+    assert(strcmp(host, "127.0.0.1") == 0);
+    ss_sysproxy_normalize_host("[::1]", host, sizeof(host));
+    assert(strcmp(host, "::1") == 0);
+
+    ss_sysproxy_backend_t b = SS_PROXY_BACKEND_AUTO;
+    assert(ss_sysproxy_parse_backend("gnome", &b) && b == SS_PROXY_BACKEND_GNOME);
+    assert(ss_sysproxy_parse_backend("nm", &b) && b == SS_PROXY_BACKEND_NM);
+    assert(ss_sysproxy_parse_backend("macos", &b) && b == SS_PROXY_BACKEND_MACOS);
+    assert(!ss_sysproxy_parse_backend("invalid", &b));
+
+    const char *path = "/tmp/ss_c23_test_client.json";
+    FILE *fp = fopen(path, "wb");
+    assert(fp != nullptr);
+    fputs("{\n"
+          "  \"server\": \"2001:db8::1\",\n"
+          "  \"server_port\": 8388,\n"
+          "  \"password\": \"u9V5Y7xP2kQ8mN1zR4tW6cB3fH0jL9aD2eG5sK8vX1M=\",\n"
+          "  \"method\": \"2022-blake3-aes-256-gcm\",\n"
+          "  \"local_address\": \"127.0.0.1\",\n"
+          "  \"local_port\": 1080,\n"
+          "  \"http_port\": 1081,\n"
+          "  \"mode\": \"tcp_and_udp\",\n"
+          "  \"sys_proxy\": true,\n"
+          "  \"proxy_service\": \"Wi-Fi\"\n"
+          "}\n", fp);
+    fclose(fp);
+
+    ss_client_cfg_t cfg = {};
+    char *argv[] = { (char *)"ss-local", (char *)"-c", (char *)path, (char *)"-l", (char *)"2080" };
+    assert(ss_client_cfg_parse_args(&cfg, 5, argv) == SS_CFG_OK);
+    assert(cfg.action == SS_CLIENT_ACTION_RUN);
+    assert(strcmp(cfg.server, "2001:db8::1") == 0);
+    assert(cfg.server_port == 8388);
+    assert(cfg.local_port == 2080); /* CLI overrides JSON */
+    assert(cfg.http_port == 1081);
+    assert(cfg.enable_udp);
+    assert(cfg.sys_proxy);
+    assert(strcmp(cfg.proxy_service, "Wi-Fi") == 0);
+    ss_client_cfg_clear(&cfg);
+    unlink(path);
+
+    /* Standalone proxy control requires no -s/-k */
+    char *argv_off[] = { (char *)"ss-local", (char *)"--sys-proxy-off", (char *)"--proxy-service", (char *)"Wi-Fi" };
+    assert(ss_client_cfg_parse_args(&cfg, 4, argv_off) == SS_CFG_OK);
+    assert(cfg.action == SS_CLIENT_ACTION_PROXY_OFF);
+    assert(strcmp(cfg.proxy_service, "Wi-Fi") == 0);
+    ss_client_cfg_clear(&cfg);
+
+    printf("[PASS] test_client_config_and_sysproxy\n");
+}
+
 int main(void) {
     test_blake3_official_vectors();
     test_xchacha20_official_vectors();
@@ -888,6 +1100,8 @@ int main(void) {
     test_addr_codec();
     test_replay_rotation();
     test_config_json();
+    test_client_stream_and_udp();
+    test_client_config_and_sysproxy();
 
     printf("All C23 unit tests passed!\n");
     return 0;

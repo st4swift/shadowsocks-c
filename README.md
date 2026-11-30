@@ -1,6 +1,6 @@
 # shadowsocks-c (C23)
 
-使用标准 **C23 (`-std=c23`)** 编写的高性能 Shadowsocks 服务端，支持 **SIP022 AEAD-2022 Ciphers** 与经典 **AEAD-2017** 算法，原生支持 **IPv4 / IPv6 双栈**与 TCP / UDP 中继，同时面向 **macOS** 与 **Debian 13 (Linux x86_64)** 构建。
+使用标准 **C23 (`-std=c23`)** 编写的高性能 Shadowsocks 服务端（`ss-server`）与命令行客户端（`ss-local`），支持 **SIP022 AEAD-2022 Ciphers** 与经典 **AEAD-2017** 算法，原生支持 **IPv4 / IPv6 双栈**、TCP / UDP 中继、SOCKS5 + HTTP/HTTPS 代理，以及 **macOS / Debian 13 Wi-Fi 系统网络代理命令行一键启停**，同时面向 **macOS** 与 **Debian 13 (Linux x86_64)** 构建。
 
 > 本实现专注于单密钥高速转发，**不包含** SIP023 Extensible Identity Headers（EIH）多用户扩展。
 
@@ -29,17 +29,25 @@
 shadowsocks-c/
 ├── Makefile
 ├── Dockerfile.debian13         # Debian 13 (linux/amd64) GCC 14 C23 编译与测试脚本
-├── config.example.json         # 单端口 SIP022 + IPv4/IPv6 双栈配置示例
-├── config.multiport.example.json # 单进程多端口配置示例（servers[]）
+├── config.example.json         # 服务端单端口 SIP022 + IPv4/IPv6 双栈配置示例
+├── config.multiport.example.json # 服务端单进程多端口配置示例（servers[]）
+├── config.client.example.json  # 客户端配置示例（含系统/Wi-Fi 代理选项）
 ├── deploy/
 │   ├── ss-server.service       # Debian 13 Systemd 守护进程单元文件（含安全加固与多端口限额）
 │   └── install-debian13.sh     # Debian 13 (x86_64) 服务端一键安装脚本（支持单端口/多端口/自定义配置/卸载）
 ├── dist/
-│   ├── ss-server-macos-arm64   # macOS (arm64) 预编译二进制
-│   └── ss-server-linux-x86_64  # Debian 13 (Linux x86_64) 预编译二进制
+│   ├── ss-server-macos-arm64   # macOS (arm64) 服务端预编译二进制
+│   ├── ss-server-linux-x86_64  # Debian 13 (Linux x86_64) 服务端预编译二进制
+│   ├── ss-local-macos-arm64    # macOS (arm64) 命令行客户端预编译二进制
+│   └── ss-local-linux-x86_64   # Debian 13 (Linux x86_64) 命令行客户端预编译二进制
 ├── src/
-│   ├── main.c                  # 入口、self-pipe 优雅信号处理与主循环
-│   ├── config.h/.c             # CLI 参数与内置轻量 JSON 配置解析
+│   ├── main.c                  # 服务端入口、self-pipe 优雅信号处理与主循环
+│   ├── config.h/.c             # 服务端 CLI 参数与多端口 JSON 配置解析
+│   ├── local_main.c            # 客户端入口、信号优雅退出与系统/Wi-Fi 代理自动恢复
+│   ├── client_config.h/.c      # 客户端 CLI 参数与 JSON 配置解析
+│   ├── local_tcp.h/.c          # 本地非阻塞代理（单端口自动识别 SOCKS5 + HTTP/HTTPS CONNECT + /proxy.pac）
+│   ├── local_udp.h/.c          # 本地 SOCKS5 UDP ASSOCIATE 双向加密中继
+│   ├── sysproxy.h/.c           # macOS (Wi-Fi networksetup) & Debian 13 (GNOME/KDE/NetworkManager Wi-Fi) 代理控制
 │   ├── log.h/.c                # 线程安全分级日志
 │   ├── buffer.h/.c             # 溢出安全动态字节缓冲区（<stdckdint.h>）
 │   ├── addr.h/.c               # SOCKS5 地址编解码（IPv4/Domain/IPv6）
@@ -47,11 +55,11 @@ shadowsocks-c/
 │   ├── blake3.h/.c             # 纯 C23 BLAKE3 实现
 │   ├── xchacha20.h/.c          # HChaCha20 & XChaCha20-Poly1305 AEAD 实现
 │   ├── replay.h/.c             # 双缓冲 Bloom Filter + 2048-bit UDP 滑动窗口
-│   ├── crypto.h/.c             # SIP022 与 AEAD-2017 核心加解密实现
+│   ├── crypto.h/.c             # 服务端 & 客户端 SIP022 / AEAD-2017 核心加解密实现
 │   ├── evloop.h/.c             # 跨平台事件循环（kqueue / epoll / poll）
 │   ├── dns.h/.c                # 异步 DNS 线程池（支持 ipv6_first）
-│   ├── tcp_relay.h/.c          # 非阻塞 TCP 中继状态机
-│   └── udp_relay.h/.c          # 非阻塞 UDP 中继与双栈会话管理
+│   ├── tcp_relay.h/.c          # 服务端非阻塞 TCP 中继状态机
+│   └── udp_relay.h/.c          # 服务端非阻塞 UDP 中继与双栈会话管理
 └── tests/
     ├── test_crypto.c           # 单元测试（官方 BLAKE3/HChaCha20/RFC5869 向量、SIP022、防重放等）
     └── test_e2e.c              # 双栈 IPv4+IPv6 端到端集成测试（v4<->v4、v6<->v6、v4<->v6、DNS、半关闭、重放）
@@ -179,3 +187,64 @@ sudo systemctl restart ss-server       # 修改 /etc/shadowsocks/config.json 后
 sudo journalctl -u ss-server -f        # 实时查看日志
 sudo ss -tulnp | grep ss-server        # 查看所有多端口 TCP/UDP 监听状态
 ```
+
+## 命令行客户端（`ss-local`）与 Wi-Fi / 系统网络代理
+
+`ss-local` 为纯命令行 C23 客户端（无 GUI），本地监听端口默认**同时自动识别 SOCKS5（含 `UDP ASSOCIATE`）、HTTP/HTTPS `CONNECT` 代理，并内置 `http://127.0.0.1:1080/proxy.pac`**，也支持通过 `--http-port` 指定独立 HTTP 端口。
+
+### 启动客户端并自动开启 macOS / Debian 13 网络代理（Wi-Fi）
+
+加上 `--sys-proxy`（或 `-P`）后，启动时会自动配置系统/Wi-Fi 网络代理；按 `Ctrl+C`（`SIGINT` / `SIGTERM` / `SIGHUP`）退出时**自动关闭并恢复系统代理**：
+
+```bash
+# macOS: 连接服务端并自动开启 Wi-Fi 网络代理（SOCKS5 + HTTP/HTTPS + 本地地址绕过）
+./dist/ss-local-macos-arm64 \
+    -s <服务器IP或域名> -p 8388 -m 2022-blake3-aes-256-gcm -k "<Base64-PSK>" \
+    -b 127.0.0.1 -l 1080 -u --sys-proxy
+
+# macOS: 显式指定网络服务名（默认自动识别 "Wi-Fi"）或仅启用 SOCKS5
+./dist/ss-local-macos-arm64 -c config.client.example.json --sys-proxy --proxy-service "Wi-Fi"
+
+# Debian 13 (x86_64): 自动适配 GNOME (gsettings) / KDE / NetworkManager Wi-Fi (nmcli + /proxy.pac) / 无桌面 env
+./dist/ss-local-linux-x86_64 \
+    -s <服务器IP或域名> -p 8388 -m 2022-blake3-aes-256-gcm -k "<Base64-PSK>" \
+    -b 127.0.0.1 -l 1080 -u --sys-proxy
+
+# Debian 13: 显式指定 NetworkManager Wi-Fi 连接名称
+./dist/ss-local-linux-x86_64 -c config.client.example.json --sys-proxy --proxy-backend nm --proxy-service "<Wi-Fi名称>"
+```
+
+### 独立代理控制命令（无需连接服务端）
+
+```bash
+# 查看当前 macOS (Wi-Fi) / Debian 13 网络代理状态
+./ss-local --sys-proxy-status
+
+# 手动开启 / 关闭 macOS (Wi-Fi) 或 Debian 13 系统代理（若进程被 kill -9 可用此命令一键恢复）
+./ss-local --sys-proxy-on -b 127.0.0.1 -l 1080
+./ss-local --sys-proxy-off
+
+# 在无桌面终端直接注入代理环境变量（curl / git / apt 等）
+eval "$(./ss-local --print-env -b 127.0.0.1 -l 1080)"
+```
+
+### 客户端参数说明
+
+| 参数 | 说明 | 默认值 |
+| --- | --- | --- |
+| `-c <file>` | 客户端 JSON 配置文件（见 [config.client.example.json](config.client.example.json)） | 无 |
+| `-s <host>` | 远端 `ss-server` 地址（支持 IPv4 / IPv6 / 域名） | 必填 |
+| `-p <port>` | 远端 `ss-server` 端口 | `8388` |
+| `-k <password>` | Base64 PSK（SIP022）或密码（AEAD-2017） | 必填 |
+| `-m <method>` | 加密算法（SIP022 或 AEAD-2017） | `2022-blake3-aes-256-gcm` |
+| `-b <addr>` | 本地监听地址（支持 `127.0.0.1`、`::1`、`::`） | `127.0.0.1` |
+| `-l <port>` | 本地 SOCKS5 + HTTP/HTTPS 代理端口 | `1080` |
+| `--http-port <port>` | 可选独立 HTTP/HTTPS 代理端口（`0` 表示复用 `-l`） | `0` |
+| `-u` | 启用 SOCKS5 `UDP ASSOCIATE` 中继 | 关闭 |
+| `-6` | 解析远端服务端域名时优先 IPv6（AAAA） | 关闭 |
+| `-P` / `--sys-proxy` | 启动时自动开启 macOS (Wi-Fi) / Debian 13 系统代理，退出时自动关闭 | 关闭 |
+| `--proxy-service <name>` | 指定 macOS 服务名（如 `"Wi-Fi"`）或 Debian 13 NM Wi-Fi 名称 | `auto` |
+| `--proxy-socks-only` | 系统代理仅启用 SOCKS5（不设置 HTTP/HTTPS） | 关闭 |
+| `--proxy-backend <name>` | 强制指定代理后端：`auto` / `macos` / `gnome` / `kde` / `nm` / `env` | `auto` |
+| `--sys-proxy-on/off/status` | 独立开启 / 关闭 / 查看系统（Wi-Fi）代理状态 | — |
+| `--print-env` | 输出终端 `export http_proxy/https_proxy/all_proxy` 语句 | — |

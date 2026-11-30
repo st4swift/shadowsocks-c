@@ -5,6 +5,8 @@
 #include "crypto.h"
 #include "dns.h"
 #include "evloop.h"
+#include "local_tcp.h"
+#include "local_udp.h"
 #include "log.h"
 #include "replay.h"
 #include "tcp_relay.h"
@@ -1012,6 +1014,326 @@ static void run_e2e_multiport(uint16_t echo_tcp4, uint16_t echo_tcp6,
     printf("[PASS] e2e multi-port single-process (3 SIP022 ports on ::, TCP+UDP, v4+v6, cross-port key isolation)\n");
 }
 
+typedef struct {
+    ss_evloop_t *loop;
+    ss_dns_t *dns;
+    ss_crypto_t crypto;
+    ss_replay_filter_t replay;
+    ss_local_udp_t *ludp;
+    ss_local_tcp_t *ltcp;
+    pthread_t tid;
+} local_env_t;
+
+static void *local_loop_thread(void *arg) {
+    local_env_t *e = arg;
+    while (ss_evloop_is_running(e->loop)) {
+        (void)ss_evloop_poll(e->loop, 50);
+    }
+    return nullptr;
+}
+
+static void run_e2e_local_client(const char *method, const char *remote_host,
+                                 uint16_t echo_tcp4, uint16_t echo_tcp6, uint16_t hc_tcp4,
+                                 uint16_t echo_udp4, uint16_t echo_udp6) {
+    const ss_cipher_info_t *info = ss_cipher_find(method);
+    assert(info != nullptr);
+
+    char pw[64] = {};
+    if (info->is_aead2022) {
+        uint8_t raw[32] = {};
+        assert(RAND_bytes(raw, (int)info->key_len) == 1);
+        assert(ss_base64_encode(raw, info->key_len, pw, sizeof(pw), nullptr));
+    } else {
+        snprintf(pw, sizeof(pw), "e2e-local-pw-%s", method);
+    }
+
+    /* 1. Start real ss-server on dual-stack [::] */
+    ss_test_env_t srv = {};
+    ss_env_start(&srv, "::", method, pw, false);
+    uint16_t srv_tcp_port = ss_tcp_server_port(srv.tcp);
+    uint16_t srv_udp_port = ss_udp_server_port(srv.udp);
+
+    /* 2. Start real ss-local (SOCKS5 + HTTP/HTTPS + dedicated HTTP port + UDP ASSOCIATE) */
+    local_env_t loc = {};
+    assert(ss_crypto_init(&loc.crypto, method, pw));
+    assert(ss_replay_init_custom(&loc.replay, 14, 2'000));
+    loc.loop = ss_evloop_create();
+    assert(loc.loop != nullptr);
+    loc.dns = ss_dns_create(loc.loop, 2, false);
+    assert(loc.dns != nullptr);
+
+    loc.ludp = ss_local_udp_create(loc.loop, loc.dns, &loc.crypto, &loc.replay,
+                                   "127.0.0.1", 0, remote_host, srv_udp_port, 60, 64);
+    assert(loc.ludp != nullptr);
+
+    /* Probe an available ephemeral port for the optional dedicated HTTP listener */
+    int probe_fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(probe_fd >= 0);
+    struct sockaddr_in probe_sa = { .sin_family = AF_INET };
+    assert(inet_pton(AF_INET, "127.0.0.1", &probe_sa.sin_addr) == 1);
+    assert(bind(probe_fd, (struct sockaddr *)&probe_sa, sizeof(probe_sa)) == 0);
+    socklen_t probe_len = sizeof(probe_sa);
+    assert(getsockname(probe_fd, (struct sockaddr *)&probe_sa, &probe_len) == 0);
+    uint16_t extra_http_port = ntohs(probe_sa.sin_port);
+    close(probe_fd);
+
+    loc.ltcp = ss_local_tcp_create(loc.loop, loc.dns, &loc.crypto, &loc.replay, loc.ludp,
+                                   "127.0.0.1", 0, extra_http_port,
+                                   remote_host, srv_tcp_port, 30, 128);
+    assert(loc.ltcp != nullptr);
+    uint16_t loc_port = ss_local_tcp_port(loc.ltcp);
+    uint16_t loc_http_port = ss_local_tcp_http_port(loc.ltcp);
+    assert(loc_port > 0 && loc_http_port == extra_http_port);
+
+    assert(pthread_create(&loc.tid, nullptr, local_loop_thread, &loc) == 0);
+
+    /* A. SOCKS5 CONNECT -> IPv4 echo (128 KiB streaming) */
+    {
+        int fd = connect_loopback4(loc_port);
+        uint8_t greet[3] = { 0x05, 0x01, 0x00 };
+        assert(send_all(fd, greet, sizeof(greet)));
+        uint8_t grep[2] = {};
+        assert(recv_exact(fd, grep, sizeof(grep)));
+        assert(grep[0] == 0x05 && grep[1] == 0x00);
+
+        uint8_t req[10] = {
+            0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1,
+            (uint8_t)(echo_tcp4 >> 8), (uint8_t)(echo_tcp4 & 0xFFU)
+        };
+        assert(send_all(fd, req, sizeof(req)));
+        uint8_t rep[10] = {};
+        assert(recv_exact(fd, rep, sizeof(rep)));
+        assert(rep[0] == 0x05 && rep[1] == 0x00);
+
+        static constexpr size_t BIG = 128 * 1024;
+        uint8_t *tx = malloc(BIG);
+        uint8_t *rx = malloc(BIG);
+        for (size_t i = 0; i < BIG; i++) tx[i] = (uint8_t)((i * 73 + 19) & 0xFFU);
+        assert(send_all(fd, tx, BIG));
+        assert(recv_exact(fd, rx, BIG));
+        assert(memcmp(tx, rx, BIG) == 0);
+        free(tx);
+        free(rx);
+        close(fd);
+    }
+
+    /* B. SOCKS5 CONNECT -> IPv6 echo (ATYP=0x04) */
+    {
+        int fd = connect_loopback4(loc_port);
+        uint8_t greet[3] = { 0x05, 0x01, 0x00 };
+        assert(send_all(fd, greet, sizeof(greet)));
+        uint8_t grep[2] = {};
+        assert(recv_exact(fd, grep, sizeof(grep)));
+        assert(grep[0] == 0x05 && grep[1] == 0x00);
+
+        uint8_t req[22] = { 0x05, 0x01, 0x00, 0x04 };
+        req[19] = 1; /* ::1 */
+        req[20] = (uint8_t)(echo_tcp6 >> 8);
+        req[21] = (uint8_t)(echo_tcp6 & 0xFFU);
+        assert(send_all(fd, req, sizeof(req)));
+        uint8_t rep[10] = {};
+        assert(recv_exact(fd, rep, sizeof(rep)));
+        assert(rep[0] == 0x05 && rep[1] == 0x00);
+
+        const char *msg = "socks5-ipv6-roundtrip";
+        assert(send_all(fd, (const uint8_t *)msg, strlen(msg)));
+        uint8_t rx[64] = {};
+        assert(recv_exact(fd, rx, strlen(msg)));
+        assert(memcmp(rx, msg, strlen(msg)) == 0);
+        close(fd);
+    }
+
+    /* C. SOCKS5 CONNECT -> Domain ("localhost") + Half-close */
+    {
+        int fd = connect_loopback4(loc_port);
+        uint8_t greet[3] = { 0x05, 0x01, 0x00 };
+        assert(send_all(fd, greet, sizeof(greet)));
+        uint8_t grep[2] = {};
+        assert(recv_exact(fd, grep, sizeof(grep)));
+
+        uint8_t req[16] = { 0x05, 0x01, 0x00, 0x03, 9 };
+        memcpy(req + 5, "localhost", 9);
+        req[14] = (uint8_t)(hc_tcp4 >> 8);
+        req[15] = (uint8_t)(hc_tcp4 & 0xFFU);
+        assert(send_all(fd, req, sizeof(req)));
+        uint8_t rep[10] = {};
+        assert(recv_exact(fd, rep, sizeof(rep)));
+        assert(rep[0] == 0x05 && rep[1] == 0x00);
+
+        uint8_t body[900];
+        memset(body, 'K', sizeof(body));
+        assert(send_all(fd, body, sizeof(body)));
+        assert(shutdown(fd, SHUT_WR) == 0);
+
+        const char *exp = "HALFCLOSE_OK:900";
+        uint8_t rx[64] = {};
+        assert(recv_exact(fd, rx, strlen(exp)));
+        assert(memcmp(rx, exp, strlen(exp)) == 0);
+        close(fd);
+    }
+
+    /* D. HTTP CONNECT (multiplexed on loc_port -> IPv4, and on dedicated loc_http_port -> [::1]) */
+    {
+        uint16_t proxy_ports[2] = { loc_port, loc_http_port };
+        for (int k = 0; k < 2; k++) {
+            int fd = connect_loopback4(proxy_ports[k]);
+            char req[256] = {};
+            if (k == 0) {
+                snprintf(req, sizeof(req),
+                         "CONNECT 127.0.0.1:%u HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
+                         (unsigned)echo_tcp4, (unsigned)echo_tcp4);
+            } else {
+                snprintf(req, sizeof(req),
+                         "CONNECT [::1]:%u HTTP/1.1\r\nHost: [::1]:%u\r\n\r\n",
+                         (unsigned)echo_tcp6, (unsigned)echo_tcp6);
+            }
+            assert(send_all(fd, (const uint8_t *)req, strlen(req)));
+
+            char hdr[256] = {};
+            size_t hlen = 0;
+            while (hlen + 1 < sizeof(hdr)) {
+                ssize_t n = recv(fd, hdr + hlen, 1, 0);
+                assert(n == 1);
+                hlen++;
+                hdr[hlen] = '\0';
+                if (hlen >= 4 && memcmp(hdr + hlen - 4, "\r\n\r\n", 4) == 0) break;
+            }
+            assert(strstr(hdr, "200 Connection Established") != nullptr);
+
+            const char *msg = "https-connect-tunnel-data";
+            assert(send_all(fd, (const uint8_t *)msg, strlen(msg)));
+            uint8_t rx[64] = {};
+            assert(recv_exact(fd, rx, strlen(msg)));
+            assert(memcmp(rx, msg, strlen(msg)) == 0);
+            close(fd);
+        }
+    }
+
+    /* E. Plain HTTP Proxy (absolute-form URI rewritten to origin-form, Proxy-Connection stripped) */
+    {
+        int fd = connect_loopback4(loc_http_port);
+        char req[256] = {};
+        snprintf(req, sizeof(req),
+                 "GET http://127.0.0.1:%u/hello?x=1 HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "Proxy-Connection: keep-alive\r\n\r\n",
+                 (unsigned)echo_tcp4, (unsigned)echo_tcp4);
+        assert(send_all(fd, (const uint8_t *)req, strlen(req)));
+        assert(shutdown(fd, SHUT_WR) == 0);
+
+        char rx[512] = {};
+        size_t total = 0;
+        while (total + 1 < sizeof(rx)) {
+            ssize_t n = recv(fd, rx + total, sizeof(rx) - 1 - total, 0);
+            if (n <= 0) break;
+            total += (size_t)n;
+        }
+        rx[total] = '\0';
+        assert(strstr(rx, "GET /hello?x=1 HTTP/1.1\r\n") != nullptr);
+        assert(strstr(rx, "Proxy-Connection") == nullptr);
+        assert(strstr(rx, "Connection: close\r\n") != nullptr);
+        close(fd);
+    }
+
+    /* F. Built-in /proxy.pac endpoint */
+    {
+        int fd = connect_loopback4(loc_http_port);
+        const char *req = "GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        assert(send_all(fd, (const uint8_t *)req, strlen(req)));
+
+        char rx[2048] = {};
+        size_t total = 0;
+        while (total + 1 < sizeof(rx)) {
+            ssize_t n = recv(fd, rx + total, sizeof(rx) - 1 - total, 0);
+            if (n <= 0) break;
+            total += (size_t)n;
+        }
+        rx[total] = '\0';
+        assert(strstr(rx, "200 OK") != nullptr);
+        assert(strstr(rx, "application/x-ns-proxy-autoconfig") != nullptr);
+        assert(strstr(rx, "FindProxyForURL") != nullptr);
+        char expect_socks[64] = {};
+        snprintf(expect_socks, sizeof(expect_socks), "SOCKS5 127.0.0.1:%u", (unsigned)loc_port);
+        assert(strstr(rx, expect_socks) != nullptr);
+        close(fd);
+    }
+
+    /* G. SOCKS5 UDP ASSOCIATE -> IPv4 & IPv6 UDP echo targets */
+    {
+        /* Give async DNS a brief moment if remote_host is a domain name */
+        if (strcmp(remote_host, "localhost") == 0) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 50'000'000L };
+            nanosleep(&ts, nullptr);
+        }
+
+        int cfd = connect_loopback4(loc_port);
+        uint8_t greet[3] = { 0x05, 0x01, 0x00 };
+        assert(send_all(cfd, greet, sizeof(greet)));
+        uint8_t grep[2] = {};
+        assert(recv_exact(cfd, grep, sizeof(grep)));
+        assert(grep[0] == 0x05 && grep[1] == 0x00);
+
+        uint8_t ureq[10] = { 0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0 };
+        assert(send_all(cfd, ureq, sizeof(ureq)));
+        uint8_t urep[10] = {};
+        assert(recv_exact(cfd, urep, sizeof(urep)));
+        assert(urep[0] == 0x05 && urep[1] == 0x00 && urep[3] == 0x01);
+        uint16_t udp_relay_port = (uint16_t)(((uint16_t)urep[8] << 8) | urep[9]);
+        assert(udp_relay_port == ss_local_udp_port(loc.ludp));
+
+        int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+        assert(ufd >= 0);
+        struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+        setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        struct sockaddr_in relay_sa = { .sin_family = AF_INET, .sin_port = htons(udp_relay_port) };
+        memcpy(&relay_sa.sin_addr, urep + 4, 4);
+
+        /* IPv4 UDP target via SOCKS5 UDP ASSOCIATE */
+        const char *m4 = "socks5-udp-v4";
+        uint8_t dpkt[128] = { 0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1,
+                              (uint8_t)(echo_udp4 >> 8), (uint8_t)(echo_udp4 & 0xFFU) };
+        memcpy(dpkt + 10, m4, strlen(m4));
+        assert(sendto(ufd, dpkt, 10 + strlen(m4), 0, (struct sockaddr *)&relay_sa, sizeof(relay_sa)) == (ssize_t)(10 + strlen(m4)));
+
+        uint8_t rbuf[256] = {};
+        ssize_t rn = recvfrom(ufd, rbuf, sizeof(rbuf), 0, nullptr, nullptr);
+        assert(rn == (ssize_t)(10 + strlen(m4)));
+        assert(rbuf[0] == 0 && rbuf[1] == 0 && rbuf[2] == 0 && rbuf[3] == 0x01);
+        assert(memcmp(rbuf + 10, m4, strlen(m4)) == 0);
+
+        /* IPv6 UDP target via SOCKS5 UDP ASSOCIATE */
+        const char *m6 = "socks5-udp-v6";
+        uint8_t dpkt6[128] = { 0x00, 0x00, 0x00, 0x04 };
+        dpkt6[19] = 1; /* ::1 */
+        dpkt6[20] = (uint8_t)(echo_udp6 >> 8);
+        dpkt6[21] = (uint8_t)(echo_udp6 & 0xFFU);
+        memcpy(dpkt6 + 22, m6, strlen(m6));
+        assert(sendto(ufd, dpkt6, 22 + strlen(m6), 0, (struct sockaddr *)&relay_sa, sizeof(relay_sa)) == (ssize_t)(22 + strlen(m6)));
+
+        rn = recvfrom(ufd, rbuf, sizeof(rbuf), 0, nullptr, nullptr);
+        assert(rn == (ssize_t)(22 + strlen(m6)));
+        assert(rbuf[0] == 0 && rbuf[1] == 0 && rbuf[2] == 0 && rbuf[3] == 0x04);
+        assert(memcmp(rbuf + 22, m6, strlen(m6)) == 0);
+
+        close(ufd);
+        close(cfd);
+    }
+
+    ss_evloop_stop(loc.loop);
+    pthread_join(loc.tid, nullptr);
+    ss_local_tcp_destroy(loc.ltcp);
+    ss_local_udp_destroy(loc.ludp);
+    ss_dns_destroy(loc.dns);
+    ss_evloop_destroy(loc.loop);
+    ss_replay_free(&loc.replay);
+    ss_crypto_clear(&loc.crypto);
+
+    ss_env_stop(&srv);
+    printf("[PASS] e2e ss-local <-> ss-server (%s, upstream=%s): SOCKS5 TCP/UDP v4+v6, HTTP CONNECT, HTTP plain, /proxy.pac\n",
+           method, remote_host);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     ss_log_set_level(SS_LOG_ERROR);
@@ -1038,6 +1360,16 @@ int main(void) {
                              echo_udp4.port, echo_udp6.port);
 
     run_e2e_multiport(echo_tcp4.port, echo_tcp6.port, echo_udp4.port, echo_udp6.port);
+
+    run_e2e_local_client("2022-blake3-aes-256-gcm", "::1",
+                         echo_tcp4.port, echo_tcp6.port, hc_tcp4.port,
+                         echo_udp4.port, echo_udp6.port);
+    run_e2e_local_client("2022-blake3-chacha20-poly1305", "127.0.0.1",
+                         echo_tcp4.port, echo_tcp6.port, hc_tcp4.port,
+                         echo_udp4.port, echo_udp6.port);
+    run_e2e_local_client("aes-256-gcm", "localhost",
+                         echo_tcp4.port, echo_tcp6.port, hc_tcp4.port,
+                         echo_udp4.port, echo_udp6.port);
 
     mock_udp_stop(&echo_udp6);
     mock_udp_stop(&echo_udp4);

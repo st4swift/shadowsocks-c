@@ -13,12 +13,13 @@ COPY Makefile ./
 COPY src ./src
 COPY tests ./tests
 
-# Build with Debian 13 GCC 14 (-std=c23) and run full unit + IPv4/IPv6 E2E tests
+# Build ss-server and ss-local with Debian 13 GCC 14 (-std=c23) and run full unit + E2E tests
 RUN cc --version \
     && make clean all test \
-    && strip --strip-unneeded ss-server \
-    && file ss-server \
-    && ldd ss-server
+    && strip --strip-unneeded ss-server ss-local \
+    && file ss-server ss-local \
+    && ldd ss-server ss-local
 
 FROM scratch AS export
 COPY --from=builder /src/ss-server /ss-server-linux-x86_64
+COPY --from=builder /src/ss-local /ss-local-linux-x86_64

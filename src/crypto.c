@@ -1142,3 +1142,651 @@ ss_crypto_err_t ss_aead2022_udp_encrypt_server(const ss_crypto_t *c,
     free(body);
     return ret;
 }
+
+/* ---- Client-side TCP AEAD stream (AEAD-2017 & SIP022) ---- */
+
+bool ss_client_stream_init(ss_client_stream_t *s, const ss_crypto_t *crypto) {
+    if (s == nullptr || crypto == nullptr || crypto->info == nullptr) {
+        return false;
+    }
+    *s = (ss_client_stream_t){
+        .crypto = crypto,
+        .enc_ctx = EVP_CIPHER_CTX_new(),
+        .dec_ctx = EVP_CIPHER_CTX_new(),
+        .dec_state = SS_CDEC_WAIT_SALT,
+    };
+    if (s->enc_ctx == nullptr || s->dec_ctx == nullptr) {
+        ss_client_stream_free(s);
+        return false;
+    }
+    return true;
+}
+
+void ss_client_stream_free(ss_client_stream_t *s) {
+    if (s == nullptr) {
+        return;
+    }
+    if (s->enc_ctx != nullptr) {
+        EVP_CIPHER_CTX_free(s->enc_ctx);
+        s->enc_ctx = nullptr;
+    }
+    if (s->dec_ctx != nullptr) {
+        EVP_CIPHER_CTX_free(s->dec_ctx);
+        s->dec_ctx = nullptr;
+    }
+    OPENSSL_cleanse(s->enc_nonce, sizeof(s->enc_nonce));
+    OPENSSL_cleanse(s->dec_nonce, sizeof(s->dec_nonce));
+    OPENSSL_cleanse(s->req_salt, sizeof(s->req_salt));
+    OPENSSL_cleanse(s->resp_salt, sizeof(s->resp_salt));
+}
+
+ss_crypto_err_t ss_client_stream_encrypt(ss_client_stream_t *s,
+                                         const uint8_t *plain,
+                                         size_t plain_len,
+                                         ss_buf_t *out_cipher) {
+    if (s == nullptr || out_cipher == nullptr || !s->enc_initialized) {
+        return SS_CRYPTO_ERR;
+    }
+    if (plain_len == 0) {
+        return SS_CRYPTO_OK;
+    }
+    if (plain == nullptr) {
+        return SS_CRYPTO_ERR;
+    }
+
+    const ss_cipher_info_t *info = s->crypto->info;
+    size_t offset = 0;
+
+    while (offset < plain_len) {
+        size_t chunk_len = plain_len - offset;
+        if (chunk_len > info->max_chunk_len) {
+            chunk_len = info->max_chunk_len;
+        }
+
+        size_t wire_len = 2 + info->tag_len + chunk_len + info->tag_len;
+        if (!ss_buf_reserve(out_cipher, wire_len)) {
+            return SS_CRYPTO_ERR;
+        }
+
+        uint8_t *dst = ss_buf_write_ptr(out_cipher);
+        uint8_t len_be[2] = {};
+        write_u16be(len_be, (uint16_t)chunk_len);
+
+        if (!aead_seal(s->enc_ctx, s->enc_nonce, len_be, 2, dst, dst + 2) ||
+            !nonce_increment(s->enc_nonce)) {
+            return SS_CRYPTO_ERR;
+        }
+
+        uint8_t *p_dst = dst + 2 + info->tag_len;
+        if (!aead_seal(s->enc_ctx, s->enc_nonce, plain + offset, chunk_len,
+                       p_dst, p_dst + chunk_len) ||
+            !nonce_increment(s->enc_nonce)) {
+            return SS_CRYPTO_ERR;
+        }
+
+        ss_buf_commit(out_cipher, wire_len);
+        offset += chunk_len;
+    }
+
+    return SS_CRYPTO_OK;
+}
+
+ss_crypto_err_t ss_client_stream_encrypt_init(ss_client_stream_t *s,
+                                              const ss_addr_t *target,
+                                              const uint8_t *initial_plain,
+                                              size_t initial_len,
+                                              ss_buf_t *out_cipher) {
+    if (s == nullptr || target == nullptr || out_cipher == nullptr || s->enc_initialized) {
+        return SS_CRYPTO_ERR;
+    }
+    if (initial_len > 0 && initial_plain == nullptr) {
+        return SS_CRYPTO_ERR;
+    }
+
+    const ss_cipher_info_t *info = s->crypto->info;
+    uint8_t addr_buf[SS_ADDR_MAX_HEADER_LEN] = {};
+    size_t addr_len = 0;
+    if (!ss_addr_serialize(target, addr_buf, sizeof(addr_buf), &addr_len)) {
+        return SS_CRYPTO_ERR;
+    }
+
+    if (RAND_bytes(s->req_salt, (int)info->salt_len) != 1) {
+        return SS_CRYPTO_ERR;
+    }
+
+    uint8_t subkey[SS_AEAD_MAX_KEY_LEN] = {};
+    if (info->is_aead2022) {
+        derive_2022_session_subkey(s->crypto->master_key, info->key_len,
+                                   s->req_salt, info->salt_len,
+                                   subkey, info->key_len);
+    } else if (!ss_hkdf_sha1(s->req_salt, info->salt_len,
+                             s->crypto->master_key, info->key_len,
+                             SS_SUBKEY_INFO, SS_SUBKEY_INFO_LEN,
+                             subkey, info->key_len)) {
+        OPENSSL_cleanse(subkey, sizeof(subkey));
+        return SS_CRYPTO_ERR;
+    }
+
+    bool init_ok = aead_ctx_init_key(s->enc_ctx, info, subkey, true);
+    OPENSSL_cleanse(subkey, sizeof(subkey));
+    if (!init_ok) {
+        return SS_CRYPTO_ERR;
+    }
+    memset(s->enc_nonce, 0, sizeof(s->enc_nonce));
+
+    if (!ss_buf_append(out_cipher, s->req_salt, info->salt_len)) {
+        return SS_CRYPTO_ERR;
+    }
+    s->enc_initialized = true;
+
+    if (!info->is_aead2022) {
+        /* AEAD-2017: coalesce SOCKS5 target header + first chunk of initial payload */
+        size_t max_first = info->max_chunk_len - addr_len;
+        size_t take_init = (initial_len > max_first) ? max_first : initial_len;
+        uint8_t *first_chunk = malloc(addr_len + take_init);
+        if (first_chunk == nullptr) {
+            return SS_CRYPTO_ERR;
+        }
+        memcpy(first_chunk, addr_buf, addr_len);
+        if (take_init > 0) {
+            memcpy(first_chunk + addr_len, initial_plain, take_init);
+        }
+        ss_crypto_err_t rc = ss_client_stream_encrypt(s, first_chunk, addr_len + take_init, out_cipher);
+        OPENSSL_cleanse(first_chunk, addr_len + take_init);
+        free(first_chunk);
+        if (rc != SS_CRYPTO_OK) {
+            return rc;
+        }
+        if (take_init < initial_len) {
+            return ss_client_stream_encrypt(s, initial_plain + take_init, initial_len - take_init, out_cipher);
+        }
+        return SS_CRYPTO_OK;
+    }
+
+    /* SIP022: fixed header (11B + 16B tag) + variable header ([addr][pad_len][pad][init] + 16B tag) */
+    uint8_t rbyte = 0;
+    if (RAND_bytes(&rbyte, 1) != 1) {
+        rbyte = 32;
+    }
+    uint16_t pad_len = 0;
+    if (initial_len == 0) {
+        pad_len = (uint16_t)(16U + (rbyte % 113U)); /* 16..128 bytes when no initial payload */
+    } else if (initial_len < SS2022_MAX_PADDING_LEN) {
+        pad_len = (uint16_t)(16U + (rbyte % 65U));  /* 16..80 bytes for small initial payloads */
+    }
+
+    size_t hdr_overhead = addr_len + 2 + (size_t)pad_len;
+    size_t max_init = 0xFFFFU - hdr_overhead;
+    size_t take_init = (initial_len > max_init) ? max_init : initial_len;
+    size_t var_len = hdr_overhead + take_init;
+
+    uint8_t fixed[SS2022_REQ_FIXED_HDR_LEN] = {};
+    fixed[0] = SS2022_TYPE_CLIENT;
+    write_u64be(fixed + 1, (uint64_t)time(nullptr));
+    write_u16be(fixed + 9, (uint16_t)var_len);
+
+    uint8_t *var_buf = malloc(var_len);
+    if (var_buf == nullptr) {
+        return SS_CRYPTO_ERR;
+    }
+    size_t pos = 0;
+    memcpy(var_buf + pos, addr_buf, addr_len); pos += addr_len;
+    write_u16be(var_buf + pos, pad_len); pos += 2;
+    if (pad_len > 0) {
+        if (RAND_bytes(var_buf + pos, pad_len) != 1) {
+            memset(var_buf + pos, 0, pad_len);
+        }
+        pos += pad_len;
+    }
+    if (take_init > 0) {
+        memcpy(var_buf + pos, initial_plain, take_init);
+        pos += take_init;
+    }
+
+    size_t wire_len = SS2022_REQ_FIXED_HDR_LEN + info->tag_len + var_len + info->tag_len;
+    if (!ss_buf_reserve(out_cipher, wire_len)) {
+        OPENSSL_cleanse(var_buf, var_len);
+        free(var_buf);
+        return SS_CRYPTO_ERR;
+    }
+
+    uint8_t *dst = ss_buf_write_ptr(out_cipher);
+    bool sealed = aead_seal(s->enc_ctx, s->enc_nonce, fixed, SS2022_REQ_FIXED_HDR_LEN,
+                            dst, dst + SS2022_REQ_FIXED_HDR_LEN) &&
+                  nonce_increment(s->enc_nonce);
+    if (sealed) {
+        uint8_t *v_dst = dst + SS2022_REQ_FIXED_HDR_LEN + info->tag_len;
+        sealed = aead_seal(s->enc_ctx, s->enc_nonce, var_buf, var_len,
+                           v_dst, v_dst + var_len) &&
+                 nonce_increment(s->enc_nonce);
+    }
+
+    OPENSSL_cleanse(var_buf, var_len);
+    free(var_buf);
+    if (!sealed) {
+        return SS_CRYPTO_ERR;
+    }
+
+    ss_buf_commit(out_cipher, wire_len);
+
+    if (take_init < initial_len) {
+        return ss_client_stream_encrypt(s, initial_plain + take_init, initial_len - take_init, out_cipher);
+    }
+    return SS_CRYPTO_OK;
+}
+
+ss_crypto_err_t ss_client_stream_decrypt(ss_client_stream_t *s,
+                                         ss_buf_t *in_cipher,
+                                         ss_buf_t *out_plain,
+                                         ss_replay_filter_t *replay) {
+    if (s == nullptr || in_cipher == nullptr || out_plain == nullptr) {
+        return SS_CRYPTO_ERR;
+    }
+
+    const ss_cipher_info_t *info = s->crypto->info;
+
+    for (;;) {
+        size_t avail = ss_buf_len(in_cipher);
+        const uint8_t *src = ss_buf_read_ptr(in_cipher);
+
+        switch (s->dec_state) {
+        case SS_CDEC_WAIT_SALT: {
+            if (avail < info->salt_len) {
+                return SS_CRYPTO_OK;
+            }
+            memcpy(s->resp_salt, src, info->salt_len);
+            ss_buf_consume(in_cipher, info->salt_len);
+
+            if (replay != nullptr && ss_replay_check(replay, s->resp_salt, info->salt_len)) {
+                return SS_CRYPTO_REPLAY;
+            }
+
+            uint8_t subkey[SS_AEAD_MAX_KEY_LEN] = {};
+            if (info->is_aead2022) {
+                derive_2022_session_subkey(s->crypto->master_key, info->key_len,
+                                           s->resp_salt, info->salt_len,
+                                           subkey, info->key_len);
+            } else if (!ss_hkdf_sha1(s->resp_salt, info->salt_len,
+                                     s->crypto->master_key, info->key_len,
+                                     SS_SUBKEY_INFO, SS_SUBKEY_INFO_LEN,
+                                     subkey, info->key_len)) {
+                OPENSSL_cleanse(subkey, sizeof(subkey));
+                return SS_CRYPTO_ERR;
+            }
+
+            bool ok = aead_ctx_init_key(s->dec_ctx, info, subkey, false);
+            OPENSSL_cleanse(subkey, sizeof(subkey));
+            if (!ok) {
+                return SS_CRYPTO_ERR;
+            }
+            memset(s->dec_nonce, 0, sizeof(s->dec_nonce));
+            s->dec_state = info->is_aead2022 ? SS_CDEC_WAIT_2022_RESP_HDR : SS_CDEC_WAIT_LEN;
+            break;
+        }
+
+        case SS_CDEC_WAIT_2022_RESP_HDR: {
+            if (!s->enc_initialized) {
+                return SS_CRYPTO_ERR;
+            }
+            size_t hdr_len = 1 + 8 + info->salt_len + 2;
+            size_t need = hdr_len + info->tag_len;
+            if (avail < need) {
+                return SS_CRYPTO_OK;
+            }
+
+            uint8_t hdr[1 + 8 + SS_AEAD_MAX_SALT_LEN + 2] = {};
+            if (!aead_open(s->dec_ctx, s->dec_nonce, src, hdr_len, src + hdr_len, hdr)) {
+                return SS_CRYPTO_AUTH_FAIL;
+            }
+            if (!nonce_increment(s->dec_nonce)) {
+                return SS_CRYPTO_ERR;
+            }
+            ss_buf_consume(in_cipher, need);
+
+            if (hdr[0] != SS2022_TYPE_SERVER) {
+                return SS_CRYPTO_BAD_HDR;
+            }
+            if (!check_timestamp_2022(read_u64be(hdr + 1))) {
+                return SS_CRYPTO_BAD_TIME;
+            }
+            if (CRYPTO_memcmp(hdr + 9, s->req_salt, info->salt_len) != 0) {
+                return SS_CRYPTO_BAD_HDR;
+            }
+
+            uint16_t first_len = read_u16be(hdr + 9 + info->salt_len);
+            if (first_len == 0 || first_len > info->max_chunk_len) {
+                return SS_CRYPTO_BAD_LEN;
+            }
+
+            if (!s->salt_verified) {
+                if (replay != nullptr && ss_replay_check_and_add(replay, s->resp_salt, info->salt_len)) {
+                    return SS_CRYPTO_REPLAY;
+                }
+                s->salt_verified = true;
+            }
+
+            s->expected_len = first_len;
+            s->dec_state = SS_CDEC_WAIT_PAYLOAD;
+            break;
+        }
+
+        case SS_CDEC_WAIT_LEN: {
+            size_t need = 2 + info->tag_len;
+            if (avail < need) {
+                return SS_CRYPTO_OK;
+            }
+
+            uint8_t len_be[2] = {};
+            if (!aead_open(s->dec_ctx, s->dec_nonce, src, 2, src + 2, len_be)) {
+                return SS_CRYPTO_AUTH_FAIL;
+            }
+            if (!nonce_increment(s->dec_nonce)) {
+                return SS_CRYPTO_ERR;
+            }
+            ss_buf_consume(in_cipher, need);
+
+            uint16_t plen = read_u16be(len_be);
+            if (plen == 0 || plen > info->max_chunk_len) {
+                return SS_CRYPTO_BAD_LEN;
+            }
+
+            if (!s->salt_verified) {
+                if (replay != nullptr && ss_replay_check_and_add(replay, s->resp_salt, info->salt_len)) {
+                    return SS_CRYPTO_REPLAY;
+                }
+                s->salt_verified = true;
+            }
+
+            s->expected_len = plen;
+            s->dec_state = SS_CDEC_WAIT_PAYLOAD;
+            break;
+        }
+
+        case SS_CDEC_WAIT_PAYLOAD: {
+            size_t need = (size_t)s->expected_len + info->tag_len;
+            if (avail < need) {
+                return SS_CRYPTO_OK;
+            }
+
+            if (!ss_buf_reserve(out_plain, s->expected_len)) {
+                return SS_CRYPTO_ERR;
+            }
+            uint8_t *dst = ss_buf_write_ptr(out_plain);
+            if (!aead_open(s->dec_ctx, s->dec_nonce, src, s->expected_len,
+                           src + s->expected_len, dst)) {
+                return SS_CRYPTO_AUTH_FAIL;
+            }
+            if (!nonce_increment(s->dec_nonce)) {
+                return SS_CRYPTO_ERR;
+            }
+            ss_buf_commit(out_plain, s->expected_len);
+            ss_buf_consume(in_cipher, need);
+
+            s->expected_len = 0;
+            s->dec_state = SS_CDEC_WAIT_LEN;
+            break;
+        }
+        }
+    }
+}
+
+/* ---- SIP022 UDP (client side) ---- */
+
+[[nodiscard]] static ss_crypto_err_t parse_2022_udp_server_body(
+    const uint8_t *body, size_t body_len,
+    const uint8_t expected_client_session_id[static 8],
+    ss_udp2022_resp_meta_t *meta_out,
+    uint8_t *payload_out, size_t payload_cap,
+    size_t *payload_len_out) {
+    /* [type=1 (1B)][timestamp (8B)][client_session_id (8B)][pad_len (2B)][pad][src_addr][payload] */
+    if (body_len < 19 + 7 || body[0] != SS2022_TYPE_SERVER) {
+        return SS_CRYPTO_BAD_HDR;
+    }
+    if (!check_timestamp_2022(read_u64be(body + 1))) {
+        return SS_CRYPTO_BAD_TIME;
+    }
+    memcpy(meta_out->client_session_id, body + 9, 8);
+    if (CRYPTO_memcmp(meta_out->client_session_id, expected_client_session_id, 8) != 0) {
+        return SS_CRYPTO_BAD_HDR;
+    }
+
+    uint16_t pad_len = read_u16be(body + 17);
+    if (pad_len > SS2022_MAX_PADDING_LEN || 19 + (size_t)pad_len >= body_len) {
+        return SS_CRYPTO_BAD_HDR;
+    }
+
+    size_t addr_off = 19 + (size_t)pad_len;
+    size_t consumed = 0;
+    if (ss_addr_parse(body + addr_off, body_len - addr_off, &meta_out->src_addr, &consumed) != SS_ADDR_OK) {
+        return SS_CRYPTO_BAD_HDR;
+    }
+
+    size_t data_off = addr_off + consumed;
+    size_t data_len = body_len - data_off;
+    if (data_len > payload_cap) {
+        return SS_CRYPTO_ERR;
+    }
+    if (data_len > 0) {
+        memcpy(payload_out, body + data_off, data_len);
+    }
+    *payload_len_out = data_len;
+    return SS_CRYPTO_OK;
+}
+
+ss_crypto_err_t ss_aead2022_udp_encrypt_client(const ss_crypto_t *c,
+                                               const uint8_t client_session_id[static 8],
+                                               uint64_t client_packet_id,
+                                               const ss_addr_t *target_addr,
+                                               const uint8_t *payload, size_t payload_len,
+                                               uint8_t *out_pkt, size_t out_cap,
+                                               size_t *out_len) {
+    if (c == nullptr || c->info == nullptr || !c->info->is_aead2022 ||
+        target_addr == nullptr || out_pkt == nullptr || out_len == nullptr) {
+        return SS_CRYPTO_ERR;
+    }
+    if (payload_len > 0 && payload == nullptr) {
+        return SS_CRYPTO_ERR;
+    }
+    const ss_cipher_info_t *info = c->info;
+
+    uint8_t addr_buf[SS_ADDR_MAX_HEADER_LEN] = {};
+    size_t addr_len = 0;
+    if (!ss_addr_serialize(target_addr, addr_buf, sizeof(addr_buf), &addr_len)) {
+        return SS_CRYPTO_ERR;
+    }
+
+    uint16_t pad_len = (payload_len == 0) ? 16 : 0;
+
+    if (info->type == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
+        size_t body_len = 8 + 8 + 1 + 8 + 2 + pad_len + addr_len + payload_len;
+        size_t total_len = SS_XCHACHA20_NONCE_LEN + body_len + SS_XCHACHA20_TAG_LEN;
+        if (out_cap < total_len || RAND_bytes(out_pkt, (int)SS_XCHACHA20_NONCE_LEN) != 1) {
+            return SS_CRYPTO_ERR;
+        }
+
+        uint8_t *body = malloc(body_len);
+        if (body == nullptr) {
+            return SS_CRYPTO_ERR;
+        }
+
+        size_t pos = 0;
+        memcpy(body + pos, client_session_id, 8); pos += 8;
+        write_u64be(body + pos, client_packet_id); pos += 8;
+        body[pos++] = SS2022_TYPE_CLIENT;
+        write_u64be(body + pos, (uint64_t)time(nullptr)); pos += 8;
+        write_u16be(body + pos, pad_len); pos += 2;
+        if (pad_len > 0) {
+            if (RAND_bytes(body + pos, pad_len) != 1) {
+                memset(body + pos, 0, pad_len);
+            }
+            pos += pad_len;
+        }
+        memcpy(body + pos, addr_buf, addr_len); pos += addr_len;
+        if (payload_len > 0) {
+            memcpy(body + pos, payload, payload_len);
+            pos += payload_len;
+        }
+
+        bool ok = ss_xchacha20_poly1305_seal(c->master_key, out_pkt, nullptr, 0,
+                                             body, pos,
+                                             out_pkt + SS_XCHACHA20_NONCE_LEN,
+                                             out_pkt + SS_XCHACHA20_NONCE_LEN + pos);
+        OPENSSL_cleanse(body, body_len);
+        free(body);
+        if (!ok) {
+            return SS_CRYPTO_ERR;
+        }
+        *out_len = total_len;
+        return SS_CRYPTO_OK;
+    }
+
+    size_t body_len = 1 + 8 + 2 + pad_len + addr_len + payload_len;
+    size_t total_len = 16 + body_len + info->tag_len;
+    if (out_cap < total_len) {
+        return SS_CRYPTO_ERR;
+    }
+
+    uint8_t sep_hdr[16] = {};
+    memcpy(sep_hdr, client_session_id, 8);
+    write_u64be(sep_hdr + 8, client_packet_id);
+    if (!ss_aes_ecb_block(c->master_key, info->key_len, sep_hdr, out_pkt, true)) {
+        return SS_CRYPTO_ERR;
+    }
+
+    uint8_t subkey[SS_AEAD_MAX_KEY_LEN] = {};
+    derive_2022_session_subkey(c->master_key, info->key_len,
+                               client_session_id, 8,
+                               subkey, info->key_len);
+
+    uint8_t *body = malloc(body_len);
+    if (body == nullptr) {
+        OPENSSL_cleanse(subkey, sizeof(subkey));
+        return SS_CRYPTO_ERR;
+    }
+
+    size_t pos = 0;
+    body[pos++] = SS2022_TYPE_CLIENT;
+    write_u64be(body + pos, (uint64_t)time(nullptr)); pos += 8;
+    write_u16be(body + pos, pad_len); pos += 2;
+    if (pad_len > 0) {
+        if (RAND_bytes(body + pos, pad_len) != 1) {
+            memset(body + pos, 0, pad_len);
+        }
+        pos += pad_len;
+    }
+    memcpy(body + pos, addr_buf, addr_len); pos += addr_len;
+    if (payload_len > 0) {
+        memcpy(body + pos, payload, payload_len);
+        pos += payload_len;
+    }
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    ss_crypto_err_t ret = SS_CRYPTO_ERR;
+    if (ctx != nullptr &&
+        aead_ctx_init_key(ctx, info, subkey, true) &&
+        aead_seal(ctx, sep_hdr + 4, body, pos,
+                  out_pkt + 16, out_pkt + 16 + pos)) {
+        *out_len = total_len;
+        ret = SS_CRYPTO_OK;
+    }
+
+    if (ctx != nullptr) {
+        EVP_CIPHER_CTX_free(ctx);
+    }
+    OPENSSL_cleanse(subkey, sizeof(subkey));
+    OPENSSL_cleanse(body, body_len);
+    free(body);
+    return ret;
+}
+
+ss_crypto_err_t ss_aead2022_udp_decrypt_server(const ss_crypto_t *c,
+                                               const uint8_t expected_client_session_id[static 8],
+                                               const uint8_t *pkt, size_t pkt_len,
+                                               ss_udp2022_resp_meta_t *meta_out,
+                                               uint8_t *payload_out, size_t payload_cap,
+                                               size_t *payload_len_out) {
+    if (c == nullptr || c->info == nullptr || !c->info->is_aead2022 ||
+        pkt == nullptr || meta_out == nullptr ||
+        payload_out == nullptr || payload_len_out == nullptr) {
+        return SS_CRYPTO_ERR;
+    }
+    *meta_out = (ss_udp2022_resp_meta_t){};
+    const ss_cipher_info_t *info = c->info;
+
+    if (info->type == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
+        if (pkt_len < SS_XCHACHA20_NONCE_LEN + 16 + 26 + SS_XCHACHA20_TAG_LEN) {
+            return SS_CRYPTO_AUTH_FAIL;
+        }
+        size_t ct_len = pkt_len - SS_XCHACHA20_NONCE_LEN - SS_XCHACHA20_TAG_LEN;
+        uint8_t *plain = malloc(ct_len);
+        if (plain == nullptr) {
+            return SS_CRYPTO_ERR;
+        }
+
+        if (!ss_xchacha20_poly1305_open(c->master_key, pkt, nullptr, 0,
+                                        pkt + SS_XCHACHA20_NONCE_LEN, ct_len,
+                                        pkt + SS_XCHACHA20_NONCE_LEN + ct_len,
+                                        plain)) {
+            free(plain);
+            return SS_CRYPTO_AUTH_FAIL;
+        }
+
+        memcpy(meta_out->server_session_id, plain, 8);
+        meta_out->packet_id = read_u64be(plain + 8);
+
+        ss_crypto_err_t rc = parse_2022_udp_server_body(plain + 16, ct_len - 16,
+                                                        expected_client_session_id,
+                                                        meta_out, payload_out, payload_cap,
+                                                        payload_len_out);
+        OPENSSL_cleanse(plain, ct_len);
+        free(plain);
+        return rc;
+    }
+
+    if (pkt_len < 16 + 26 + info->tag_len) {
+        return SS_CRYPTO_AUTH_FAIL;
+    }
+
+    uint8_t sep_hdr[16] = {};
+    if (!ss_aes_ecb_block(c->master_key, info->key_len, pkt, sep_hdr, false)) {
+        return SS_CRYPTO_ERR;
+    }
+    memcpy(meta_out->server_session_id, sep_hdr, 8);
+    meta_out->packet_id = read_u64be(sep_hdr + 8);
+
+    uint8_t subkey[SS_AEAD_MAX_KEY_LEN] = {};
+    derive_2022_session_subkey(c->master_key, info->key_len,
+                               meta_out->server_session_id, 8,
+                               subkey, info->key_len);
+
+    size_t ct_len = pkt_len - 16 - info->tag_len;
+    uint8_t *body = malloc(ct_len);
+    if (body == nullptr) {
+        OPENSSL_cleanse(subkey, sizeof(subkey));
+        return SS_CRYPTO_ERR;
+    }
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    bool dec_ok = ctx != nullptr &&
+                  aead_ctx_init_key(ctx, info, subkey, false) &&
+                  aead_open(ctx, sep_hdr + 4,
+                            pkt + 16, ct_len,
+                            pkt + 16 + ct_len, body);
+    if (ctx != nullptr) {
+        EVP_CIPHER_CTX_free(ctx);
+    }
+    OPENSSL_cleanse(subkey, sizeof(subkey));
+
+    if (!dec_ok) {
+        free(body);
+        return SS_CRYPTO_AUTH_FAIL;
+    }
+
+    ss_crypto_err_t rc = parse_2022_udp_server_body(body, ct_len,
+                                                    expected_client_session_id,
+                                                    meta_out, payload_out, payload_cap,
+                                                    payload_len_out);
+    OPENSSL_cleanse(body, ct_len);
+    free(body);
+    return rc;
+}

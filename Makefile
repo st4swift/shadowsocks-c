@@ -1,5 +1,6 @@
 CC      ?= cc
 UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
 
 # Auto-detect OpenSSL headers & libcrypto
 OPENSSL_CFLAGS := $(shell pkg-config --cflags libcrypto 2>/dev/null)
@@ -25,7 +26,7 @@ endif
 CFLAGS  := -std=c23 -Wall -Wextra -Werror -O2 -Isrc $(PLATFORM_CFLAGS) $(OPENSSL_CFLAGS) $(EXTRA_CFLAGS)
 LDFLAGS := $(OPENSSL_LIBS) -lpthread $(EXTRA_LDFLAGS)
 
-CORE_SRCS := \
+COMMON_SRCS := \
 	src/log.c \
 	src/buffer.c \
 	src/addr.c \
@@ -35,30 +36,45 @@ CORE_SRCS := \
 	src/replay.c \
 	src/crypto.c \
 	src/evloop.c \
-	src/dns.c \
+	src/dns.c
+
+SERVER_SRCS := \
 	src/tcp_relay.c \
 	src/udp_relay.c \
 	src/config.c
 
-CORE_OBJS := $(CORE_SRCS:.c=.o)
-MAIN_OBJ  := src/main.o
+CLIENT_SRCS := \
+	src/local_tcp.c \
+	src/local_udp.c \
+	src/sysproxy.c \
+	src/client_config.c
 
-TARGET := ss-server
+COMMON_OBJS := $(COMMON_SRCS:.c=.o)
+SERVER_OBJS := $(SERVER_SRCS:.c=.o)
+CLIENT_OBJS := $(CLIENT_SRCS:.c=.o)
+SERVER_MAIN := src/main.o
+CLIENT_MAIN := src/local_main.o
 
-.PHONY: all clean test asan debian13-x86_64
+SERVER_TARGET := ss-server
+CLIENT_TARGET := ss-local
 
-all: $(TARGET)
+.PHONY: all clean test asan debian13-x86_64 macos-dist
 
-$(TARGET): $(CORE_OBJS) $(MAIN_OBJ)
+all: $(SERVER_TARGET) $(CLIENT_TARGET)
+
+$(SERVER_TARGET): $(COMMON_OBJS) $(SERVER_OBJS) $(SERVER_MAIN)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(CLIENT_TARGET): $(COMMON_OBJS) $(CLIENT_OBJS) $(CLIENT_MAIN)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 src/%.o: src/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-test_crypto: tests/test_crypto.c $(CORE_OBJS)
+test_crypto: tests/test_crypto.c $(COMMON_OBJS) $(SERVER_OBJS) $(CLIENT_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_e2e: tests/test_e2e.c $(CORE_OBJS)
+test_e2e: tests/test_e2e.c $(COMMON_OBJS) $(SERVER_OBJS) $(CLIENT_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test: test_crypto test_e2e
@@ -69,12 +85,19 @@ asan: clean
 	$(MAKE) EXTRA_CFLAGS="-g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer" \
 	        EXTRA_LDFLAGS="-fsanitize=address,undefined" test
 
+macos-dist: all
+	mkdir -p dist
+	install -m 0755 $(SERVER_TARGET) dist/ss-server-macos-$(UNAME_M)
+	install -m 0755 $(CLIENT_TARGET) dist/ss-local-macos-$(UNAME_M)
+
 debian13-x86_64:
 	mkdir -p dist
 	rm -rf dist/.export-debian13
 	docker build --platform linux/amd64 -f Dockerfile.debian13 --target export --output type=local,dest=dist/.export-debian13 .
 	install -m 0755 dist/.export-debian13/ss-server-linux-x86_64 dist/ss-server-linux-x86_64
+	install -m 0755 dist/.export-debian13/ss-local-linux-x86_64 dist/ss-local-linux-x86_64
 	rm -rf dist/.export-debian13
 
 clean:
-	rm -f $(CORE_OBJS) $(MAIN_OBJ) $(TARGET) test_crypto test_e2e
+	rm -f $(COMMON_OBJS) $(SERVER_OBJS) $(CLIENT_OBJS) $(SERVER_MAIN) $(CLIENT_MAIN) \
+	      $(SERVER_TARGET) $(CLIENT_TARGET) test_crypto test_e2e

@@ -99,6 +99,38 @@ typedef struct {
     ss_addr_t target;
 } ss_udp2022_meta_t;
 
+typedef enum : uint8_t {
+    SS_CDEC_WAIT_SALT = 0,
+    SS_CDEC_WAIT_2022_RESP_HDR,
+    SS_CDEC_WAIT_LEN,
+    SS_CDEC_WAIT_PAYLOAD,
+} ss_cdec_state_t;
+
+typedef struct {
+    const ss_crypto_t *crypto;
+
+    /* Encrypt direction (client -> server) */
+    EVP_CIPHER_CTX *enc_ctx;
+    uint8_t enc_nonce[SS_AEAD_NONCE_LEN];
+    uint8_t req_salt[SS_AEAD_MAX_SALT_LEN];
+    bool enc_initialized;
+
+    /* Decrypt direction (server -> client) */
+    EVP_CIPHER_CTX *dec_ctx;
+    uint8_t dec_nonce[SS_AEAD_NONCE_LEN];
+    uint8_t resp_salt[SS_AEAD_MAX_SALT_LEN];
+    ss_cdec_state_t dec_state;
+    uint16_t expected_len;
+    bool salt_verified;
+} ss_client_stream_t;
+
+typedef struct {
+    uint8_t server_session_id[8];
+    uint64_t packet_id;
+    uint8_t client_session_id[8];
+    ss_addr_t src_addr;
+} ss_udp2022_resp_meta_t;
+
 [[nodiscard]] const ss_cipher_info_t *ss_cipher_find(const char *method);
 [[nodiscard]] const char *ss_crypto_err_str(ss_crypto_err_t code);
 
@@ -157,5 +189,41 @@ void ss_aead_stream_free(ss_aead_stream_t *s);
                                                              const uint8_t *payload, size_t payload_len,
                                                              uint8_t *out_pkt, size_t out_cap,
                                                              size_t *out_len);
+
+/* Per-TCP-connection client AEAD stream (AEAD-2017 & SIP022) */
+[[nodiscard]] bool ss_client_stream_init(ss_client_stream_t *s, const ss_crypto_t *crypto);
+void ss_client_stream_free(ss_client_stream_t *s);
+
+[[nodiscard]] ss_crypto_err_t ss_client_stream_encrypt_init(ss_client_stream_t *s,
+                                                            const ss_addr_t *target,
+                                                            const uint8_t *initial_plain,
+                                                            size_t initial_len,
+                                                            ss_buf_t *out_cipher);
+
+[[nodiscard]] ss_crypto_err_t ss_client_stream_encrypt(ss_client_stream_t *s,
+                                                       const uint8_t *plain,
+                                                       size_t plain_len,
+                                                       ss_buf_t *out_cipher);
+
+[[nodiscard]] ss_crypto_err_t ss_client_stream_decrypt(ss_client_stream_t *s,
+                                                       ss_buf_t *in_cipher,
+                                                       ss_buf_t *out_plain,
+                                                       ss_replay_filter_t *replay);
+
+/* SIP022 UDP helpers (client side) */
+[[nodiscard]] ss_crypto_err_t ss_aead2022_udp_encrypt_client(const ss_crypto_t *c,
+                                                             const uint8_t client_session_id[static 8],
+                                                             uint64_t client_packet_id,
+                                                             const ss_addr_t *target_addr,
+                                                             const uint8_t *payload, size_t payload_len,
+                                                             uint8_t *out_pkt, size_t out_cap,
+                                                             size_t *out_len);
+
+[[nodiscard]] ss_crypto_err_t ss_aead2022_udp_decrypt_server(const ss_crypto_t *c,
+                                                             const uint8_t expected_client_session_id[static 8],
+                                                             const uint8_t *pkt, size_t pkt_len,
+                                                             ss_udp2022_resp_meta_t *meta_out,
+                                                             uint8_t *payload_out, size_t payload_cap,
+                                                             size_t *payload_len_out);
 
 #endif /* SS_CRYPTO_H */
