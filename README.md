@@ -34,7 +34,8 @@ shadowsocks-c/
 ├── config.client.example.json  # 客户端配置示例（含系统/Wi-Fi 代理选项）
 ├── deploy/
 │   ├── ss-server.service       # Debian 13 Systemd 守护进程单元文件（含安全加固与多端口限额）
-│   └── install-debian13.sh     # Debian 13 (x86_64) 服务端一键安装脚本（支持单端口/多端口/自定义配置/卸载）
+│   ├── install-debian13.sh     # Debian 13 (x86_64) 服务端一键安装脚本（支持单端口/多端口/自定义配置/卸载）
+│   └── macos-tun-proxy.sh      # macOS 纯命令行 utun 全局透明代理一键启停脚本（支持 Gemini.app 等原生 App）
 ├── dist/
 │   ├── ss-server-macos-arm64   # macOS (arm64) 服务端预编译二进制
 │   ├── ss-server-linux-x86_64  # Debian 13 (Linux x86_64) 服务端预编译二进制
@@ -229,6 +230,28 @@ sudo ss -tulnp | grep ss-server        # 查看所有多端口 TCP/UDP 监听状
 
 # 在无桌面终端直接注入代理环境变量（curl / git / apt 等）
 eval "$(./ss-local --print-env -b 127.0.0.1 -l 1080)"
+```
+
+### macOS `utun` 全局透明代理（适用于 Gemini.app 等不读系统代理的原生 App）
+
+部分原生 macOS 客户端（例如官方 [Gemini.app](https://gemini.google.com/app/download)）会绕过 macOS Wi-Fi 系统代理设置。可使用 [macos-tun-proxy.sh](deploy/macos-tun-proxy.sh) 配合轻量命令行工具 `tun2proxy`（`brew install tun2proxy`）或 `tun2socks` 在内核 `utun` 层面接管全机流量到 `ss-local`：
+
+```bash
+# 0. 安装一次 tun2proxy（Homebrew 官方核心仓库，纯命令行无 GUI）
+brew install tun2proxy
+
+# 1. 检查本机依赖
+./deploy/macos-tun-proxy.sh --check
+
+# 2. 使用配置文件一键开启 macOS utun 全局透明代理（自动防回环、防 DNS 污染、防 IPv6 绕过，Ctrl+C 自动还原）
+sudo ./deploy/macos-tun-proxy.sh -c config.client.example.json
+
+# 3. 或直接传命令行参数启动
+sudo ./deploy/macos-tun-proxy.sh \
+    -s <你的Debian13服务器IP> -p 8388 -m 2022-blake3-aes-256-gcm -k "<Base64-PSK>"
+
+# 4. 若终端被意外强杀（kill -9），一键还原全部 macOS 路由、DNS 与 IPv6 设置
+sudo ./deploy/macos-tun-proxy.sh --restore
 ```
 
 ### 客户端参数说明

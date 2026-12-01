@@ -79,6 +79,7 @@ void ss_client_cfg_print_usage(const char *prog) {
             "System / Wi-Fi Network Proxy Options (macOS & Debian 13):\n"
             "  -P, --sys-proxy            Enable macOS (Wi-Fi) / Debian 13 network proxy on start,\n"
             "                             and automatically disable it on exit (Ctrl+C / SIGTERM)\n"
+            "  --no-sys-proxy             Force-disable system proxy (overrides \"sys_proxy\": true in JSON)\n"
             "  --proxy-service <name>     Target service/Wi-Fi name (macOS: e.g. \"Wi-Fi\", \"Ethernet\";\n"
             "                             Debian 13: NetworkManager Wi-Fi connection name; default: auto)\n"
             "  --proxy-socks-only         Only configure SOCKS5 in system proxy (skip HTTP/HTTPS)\n"
@@ -481,6 +482,8 @@ ss_cfg_status_t ss_client_cfg_parse_args(ss_client_cfg_t *cfg, int argc, char **
             cfg->verbose = true;
         } else if (strcmp(arg, "-P") == 0 || strcmp(arg, "--sys-proxy") == 0) {
             cfg->sys_proxy = true;
+        } else if (strcmp(arg, "--no-sys-proxy") == 0) {
+            cfg->sys_proxy = false;
         } else if (strcmp(arg, "--proxy-service") == 0) {
             if (i + 1 >= argc) { LOG_E("Option '--proxy-service' requires a value"); return SS_CFG_ERR; }
             snprintf(cfg->proxy_service, sizeof(cfg->proxy_service), "%s", argv[++i]);
